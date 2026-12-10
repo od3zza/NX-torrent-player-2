@@ -1197,7 +1197,8 @@ class MovieDetailActivity : public AddonSourcePicker
         right->addView(titleL);
 
         metaLine = new brls::Label();
-        metaLine->setText(item.type == "series" ? tr("Show") : tr("Film"));
+        metaLine->setText((item.type == "series" || item.type == "anime") ? tr("Show")
+                                                                         : tr("Film"));
         metaLine->setFontSize(19.0f);
         metaLine->setTextColor(theme::textBody());
         metaLine->setMarginTop(14.0f);
@@ -1274,7 +1275,9 @@ class MovieDetailActivity : public AddonSourcePicker
         // library film carries, so go straight to it rather than resolving an
         // addon first.
         stremio::fetchMetaAsync(
-            "https://v3-cinemeta.strem.io", "movie", item.id,
+            item.metaBase.empty() ? std::string("https://v3-cinemeta.strem.io")
+                                  : item.metaBase,
+            item.metaBase.empty() ? std::string("movie") : item.type, item.id,
             [this, live](stremio::MetaResult r) {
                 if (!*live || !r.ok) return;
                 std::string line;
@@ -1320,7 +1323,9 @@ class EpisodeDetailActivity : public AddonSourcePicker
         authKey = std::move(ak);
         art     = std::move(ar);
         watch   = std::move(w);
-        type    = "series";
+        // An anime episode asks the stream addons with the type its catalog
+        // declared; everything else is "series", as before.
+        type    = watch.type == "anime" ? "anime" : "series";
         videoId = ep.id;
         label   = ep.title.empty() ? (tr("Episode ") + std::to_string(ep.episode))
                                     : ep.title;
@@ -1754,7 +1759,10 @@ class SeriesDetailActivity : public brls::Activity
     {
         auto live = alive;
         stremio::fetchMetaAsync(
-            "https://v3-cinemeta.strem.io", "series", item.id,
+            item.metaBase.empty() ? std::string("https://v3-cinemeta.strem.io")
+                                  : item.metaBase,
+            item.type == "anime" ? std::string("anime") : std::string("series"),
+            item.id,
             [this, live](stremio::MetaResult r) {
                 if (!*live) return;
                 if (!r.ok || r.videos.empty())
@@ -2007,7 +2015,7 @@ class SeriesDetailActivity : public brls::Activity
         w.authKey      = authKey;
         w.itemId       = item.id;
         w.videoId      = v.id;
-        w.type         = "series";
+        w.type         = item.type == "anime" ? "anime" : "series";
         w.displayTitle = (v.title.empty() ? item.name : v.title) + "  (" +
                          std::to_string(v.season) + " \xC2\xB7 " +
                          std::to_string(v.episode) + ")";
@@ -2269,7 +2277,7 @@ void openLibraryItem(const std::string& authKey, const stremio::LibItem& item)
 
     // A film has no season/episode tree -- open its detail screen (poster,
     // synopsis, and the addons as source cards).
-    if (item.type != "series")
+    if (item.type != "series" && item.type != "anime")
     {
         WatchInfo watch;
         watch.authKey      = authKey;

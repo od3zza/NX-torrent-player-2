@@ -21,6 +21,21 @@ struct torrentfs;
 void setMagnetResolvedHook(
     std::function<void(const std::string& magnet, const std::string& name)> hook);
 
+// What the player remembers about local playback (see APPDATA_RESUME). Keyed by
+// the torrent (info hash for a magnet, path for a .torrent) plus the file index.
+struct LocalResume
+{
+    double posSec = 0.0;  // 0 = finished or barely started: play from the start
+    double durSec = 0.0;
+};
+// True when `fileIndex` of `source` has a record (out is filled in).
+bool localResumeFor(const std::string& source, int fileIndex, LocalResume& out);
+// The file index played last in `source`, or -1 if never played.
+int localLastFile(const std::string& source);
+// Records where playback of `fileIndex` of `source` stands.
+void localResumeSave(const std::string& source, int fileIndex, double posSec,
+                     double durSec);
+
 // A borealis view that streams a torrent (path to a .torrent file, or a magnet:
 // URI) through our on-device engine and renders it full-screen with mpv on top
 // of the borealis OpenGL context. Until mpv presents its first frame a borealis
@@ -213,6 +228,13 @@ class MpvView : public brls::Box
     // Small "buffering" spinner shown mid-playback when the stream stalls.
     brls::Box* bufferOverlay = nullptr;
     bool buffering           = false;
+    brls::Label* bufferLabel = nullptr;   // the badge's text
+    bool bufferShown         = false;     // badge visible (stall or refill)
+    std::string bufferText;               // what it says now
+    std::chrono::steady_clock::time_point stallSince;
+    // The user paused during a stall: the video resumes by itself once there is
+    // a cushion again (see updateBufferIndicator).
+    bool refillPause = false;
 
     // Pause icon + seek bar (elapsed / total time) shown while paused with A.
     brls::Box* pauseOverlay  = nullptr;
@@ -296,6 +318,25 @@ class MpvView : public brls::Box
     int64_t lastBytes = 0;
     double speedBps   = 0.0;
     std::chrono::steady_clock::time_point lastSample;
+    // Adaptive start: window used to measure how fast the demuxer cache fills
+    // (buffered secs gained per real second) while the loading screen is up.
+    std::chrono::steady_clock::time_point startWindowAt;
+    double startWindowSecs = -1.0;
+    double etaSecs         = -1.0;  // estimated seconds until playback may start
+    std::chrono::steady_clock::time_point loadStart;  // when this view opened
+
+    // Local playback memory (resume.tsv): the source/file being played, so the
+    // position can be saved while watching and at teardown.
+    void saveLocalProgress(bool force);
+    std::string localSource;
+    int localFileIndex = -1;
+    std::chrono::steady_clock::time_point localSaveLast;
+    bool localSaveValid = false;
+
+    // Pre-fetches the metadata of the next episode's top sources shortly before
+    // this one ends (once per playback).
+    void maybePrewarmNext();
+    bool prewarmStarted = false;
 
     // Stremio watch-state sync: the position is sampled alongside logStats and
     // pushed to the API every couple of minutes, plus once at teardown -- so

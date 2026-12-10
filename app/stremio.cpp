@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "addons.hpp"
 #include "appdata.hpp"
 #include "browse.hpp"
 #include "config.hpp"
@@ -447,6 +448,7 @@ const std::vector<std::string>& viewLabels()
         std::string(" ") + tr("Continue"),
         std::string(" ") + tr("Movies"),
         std::string(" ") + tr("Shows"),
+        std::string(" ") + tr("Discover"),
         std::string(" ") + tr("Library"),
         std::string(" ") + tr("Search"),
     };
@@ -1481,8 +1483,12 @@ void fetchAddonsAsync(const std::string& authKey,
     });
 }
 
+static int s_addonsRevision = 0;
+int addonsRevision() { return s_addonsRevision; }
+
 void clearAddonCache()
 {
+    ++s_addonsRevision;
     addonCache = AddonsResult();
     clearMetaCache();  // signing in as somebody else re-reads everything
 }
@@ -1859,6 +1865,7 @@ void fetchCatalogAsync(const std::string& addonBase, const std::string& type,
         if (!http::get(url, resp, err))
         {
             r.error = err;
+            brls::Logger::warning("[stremio] catalog {} failed: {}", url, err);
         }
         else
         {
@@ -2653,6 +2660,176 @@ void StremioTab::loadLibrary()
 }
 
 // R (dir +1) / L (dir -1) cycle the view; wraps around.
+// What a catalog type is called on screen.
+static std::string typeLabel(const std::string& t)
+{
+    if (t == "movie") return tr("Movies");
+    if (t == "series") return tr("Shows");
+    if (t == "anime") return tr("Anime");
+    if (t.empty()) return t;
+    std::string s = t;
+    s[0] = (char)std::toupper((unsigned char)s[0]);
+    return s;
+}
+
+// Items of a catalog that is not Cinemeta's carry the addon that listed them, so
+// the detail screen asks that addon for episodes -- except IMDB ids, which
+// Cinemeta serves best.
+static void tagMetaBase(std::vector<stremio::LibItem>& items, const std::string& base)
+{
+    if (base.empty() || base == kCinemeta) return;
+    for (auto& it : items)
+        if (it.id.rfind("tt", 0) != 0) it.metaBase = base;
+}
+
+// ---------------------------------------------------------------------------
+// Discover: the catalogs the account's addons publish. Stremio's own app builds
+// its board out of exactly these; here they are a list you pick from, and each
+// one opens as the same scrolling grid (with genre filter) the See More tiles use.
+// ---------------------------------------------------------------------------
+
+void StremioTab::renderDiscover()
+{
+    parkFocusOffList();                 // never clearViews a focused row
+    *rowsAlive = false;
+    rowsAlive  = std::make_shared<bool>(true);
+    libList->clearViews();
+    const std::string header = std::string("  ") + tr("Discover");
+    stremio::setLibraryCount(header);
+
+    // The addons changed (installed / removed in Options) since this was built.
+    if (discoverRevision != stremio::addonsRevision())
+    {
+        discoverRevision = stremio::addonsRevision();
+        discoverLoaded   = false;
+        discoverAsked    = false;
+    }
+
+    if (!discoverLoaded)
+    {
+        showStatus(tr("Loading..."), true);
+        if (!discoverAsked)
+        {
+            discoverAsked = true;
+            stremio::fetchInstalledAddonsAsync(
+                authKey, [this, live = alive](stremio::AddonListResult r) {
+                    if (!*live) return;
+                    discoverCats.clear();
+                    if (r.ok)
+                        for (const auto& a : r.addons)
+                        {
+                            std::string base = a.transportUrl;
+                            const std::string tail = "/manifest.json";
+                            if (base.size() > tail.size() &&
+                                base.compare(base.size() - tail.size(), tail.size(),
+                                             tail) == 0)
+                                base.resize(base.size() - tail.size());
+                            for (const auto& c : a.catalogs)
+                                discoverCats.push_back(
+                                    { a.name, base, c.type, c.id, c.name });
+                        }
+                    discoverLoaded = r.ok;
+                    if (!r.ok) discoverAsked = false;  // let the next visit retry
+                    if (view == View::Discover)
+                    {
+                        if (r.ok)
+                            renderView();
+                        else
+                            showStatus(tr("Could not read your addons: ") + r.error,
+                                       false);
+                    }
+                });
+        }
+        return;
+    }
+
+    if (discoverCats.empty())
+    {
+        showStatus(tr("No categories yet. Install addons that publish catalogs in "
+                      "Options > Addons."),
+                   false);
+        pendingSlide = 0;
+        libList->setTranslationX(0.0f);
+        sliding           = false;
+        resetOnShow       = false;
+        suppressFocusMove = false;
+        return;
+    }
+    loadingBox->setVisibility(brls::Visibility::GONE);
+
+    // Movies, then shows, then anime, then whatever else the addons declare.
+    std::vector<std::string> order = { "movie", "series", "anime" };
+    for (const auto& c : discoverCats)
+        if (std::find(order.begin(), order.end(), c.type) == order.end())
+            order.push_back(c.type);
+
+    brls::View* last = nullptr;
+    for (const auto& type : order)
+    {
+        bool any = false;
+        for (const auto& c : discoverCats)
+            if (c.type == type) { any = true; break; }
+        if (!any) continue;
+
+        auto* head = new brls::Label();
+        head->setText(typeLabel(type));
+        head->setFontSize(26.0f);
+        head->setMargins(libList->getChildren().empty() ? 8.0f : 26.0f, 0.0f, 10.0f,
+                         kPosterInset);
+        libList->addView(head);
+
+        for (const auto& c : discoverCats)
+        {
+            if (c.type != type) continue;
+            auto* row = new brls::Box();
+            row->setAxis(brls::Axis::ROW);
+            row->setAlignItems(brls::AlignItems::CENTER);
+            row->setPadding(16.0f, 24.0f, 16.0f, 24.0f);
+            row->setMargins(0.0f, 40.0f, 8.0f, kPosterInset);
+            row->setCornerRadius(6.0f);
+            row->setFocusable(true);
+
+            auto* name = new brls::Label();
+            name->setText(c.name);
+            name->setFontSize(22.0f);
+            name->setSingleLine(true);
+            name->setGrow(1.0f);
+            name->setMarginRight(20.0f);
+            row->addView(name);
+
+            auto* from = new brls::Label();
+            from->setText(c.addon);
+            from->setFontSize(16.0f);
+            from->setSingleLine(true);
+            from->setShrink(0.0f);
+            from->setTextColor(theme::textDim());
+            row->addView(from);
+
+            stremio::DiscoverCat copy = c;
+            row->registerClickAction([this, copy](brls::View*) {
+                openDiscoverCatalog(copy);
+                return true;
+            });
+            row->addGestureRecognizer(new brls::TapGestureRecognizer(row));
+            libList->addView(row);
+            last = row;
+        }
+    }
+    finishList(last);
+}
+
+// Opens the catalog's full-screen page straight away, empty. The page asks for its
+// own first page -- the same way it asks for every later one -- and says "Loading",
+// "Nothing here" or "Catalog unavailable" on itself. (This used to fetch the first
+// page here and open the page afterwards; when that fetch went wrong nothing at
+// all showed, which is the worst way for a menu entry to fail.)
+void StremioTab::openDiscoverCatalog(const stremio::DiscoverCat& c)
+{
+    brls::Logger::info("[discover] open {} / {} / {} from {}", c.type, c.id, c.name,
+                       c.base);
+    openSection(c.name, {}, c.type, c.id, c.base);
+}
+
 void StremioTab::cycleView(int dir)
 {
     int n = static_cast<int>(View::COUNT);
@@ -2758,6 +2935,9 @@ void StremioTab::renderView()
             else
                 loadCatalog("series", popSeries, popSeriesLoaded,
                             std::string("  ") + tr("Popular Shows"));
+            break;
+        case View::Discover:
+            renderDiscover();
             break;
         case View::Search:
             renderSearch();
@@ -3125,7 +3305,8 @@ brls::Box* StremioTab::buildSeeMoreRow(const std::string& title,
 // genre changes ("genre"). `items` is the first page, already in hand.
 void StremioTab::openSection(std::string title,
                              std::vector<stremio::LibItem> items,
-                             std::string catType, std::string catId)
+                             std::string catType, std::string catId,
+                             std::string catBase)
 {
     // Everything the page mutates. On the heap and shared, because it outlives
     // this function and belongs to the pushed page rather than to the tab --
@@ -3135,6 +3316,7 @@ void StremioTab::openSection(std::string title,
         std::vector<stremio::LibItem> items;
         std::set<std::string> ids;  // what is already on the page (see loadMore)
         std::string type, id;
+        std::string base;                    // the addon the catalog belongs to
         std::string genre;                   // "" = All
         std::vector<std::string> genresList;  // as the manifest spells them
         int nextSkip   = 0;     // what to ask the catalog for next
@@ -3163,6 +3345,7 @@ void StremioTab::openSection(std::string title,
     auto st   = std::make_shared<State>();
     st->type  = catType;
     st->id    = catId;
+    st->base  = catBase.empty() ? std::string(kCinemeta) : catBase;
     st->items = std::move(items);
     for (const auto& it : st->items) st->ids.insert(it.id);
     st->nextSkip = (int)st->items.size();
@@ -3221,8 +3404,7 @@ void StremioTab::openSection(std::string title,
     // to say it. No item count: the page pages, so any number it showed would be
     // "how much has been scrolled so far", which is not worth a line.
     auto* h = new brls::Label();
-    h->setText(std::string(catType == "series" ? tr("Shows") : tr("Movies")) + " - " +
-               title);
+    h->setText(typeLabel(catType) + " - " + title);
     h->setFontSize(28.0f);
     h->setSingleLine(true);
     h->setGrow(1.0f);  // pushes the filter to the right edge
@@ -3339,7 +3521,7 @@ void StremioTab::openSection(std::string title,
         q.skip   = st->nextSkip;
         int gen  = st->gen;
         stremio::fetchCatalogAsync(
-            kCinemeta, st->type, st->id, q,
+            st->base, st->type, st->id, q,
             [live, pageAlive, st, appendFrom, busy, gen](stremio::LibraryResult r) {
                 if (!*live || !*pageAlive) return;
                 // Answer to a question the page no longer asks.
@@ -3366,7 +3548,9 @@ void StremioTab::openSection(std::string title,
                 st->nextSkip += (int)r.items.size();
 
                 size_t from = st->items.size();
-                for (const auto& it : r.items)
+                std::vector<stremio::LibItem> got = r.items;
+                tagMetaBase(got, st->base);
+                for (const auto& it : got)
                     if (st->ids.insert(it.id).second) st->items.push_back(it);
                 if (st->items.size() == from)
                 {
@@ -3424,7 +3608,7 @@ void StremioTab::openSection(std::string title,
                     onGenre);
 
     stremio::fetchCatalogGenresAsync(
-        kCinemeta, catType, catId,
+        st->base, catType, catId,
         [live, pageAlive, st, genreCell](std::vector<std::string> g) {
             if (!*live || !*pageAlive) return;
             if (g.empty()) return;  // no genres: the row stays at All
@@ -3441,6 +3625,9 @@ void StremioTab::openSection(std::string title,
             *pageAlive     = false;  // catalog pages, the genre list
             *st->gridAlive = false;  // the artwork of the cards on screen
         }));
+
+    // Opened without a first page (the Discover tab): fetch it now.
+    if (st->items.empty()) loadMore();
 }
 
 // A section heading into libList. `left` is the inset the style needs -- see

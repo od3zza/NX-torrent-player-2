@@ -12,15 +12,20 @@
 
 #include <cctype>
 #include <cstdio>
+#include <dirent.h>
+#include <vector>
 
 #include <switch.h>  // appletGetOperationMode (isDocked)
 
+#include "addons.hpp"
+#include "appdata.hpp"
 #include "config.hpp"
 #include "theme.hpp"
 #include "update.hpp"
 #include "stremio.hpp"
 
 extern "C" {
+#include "torrent.h"
 #include "torrentfs.h"
 }
 
@@ -28,6 +33,21 @@ extern "C" {
 
 namespace
 {
+
+// Deletes every plain file in `dir` (subtitles). The folder itself stays.
+void emptyDir(const char* dir)
+{
+    DIR* d = opendir(dir);
+    if (!d) return;
+    std::vector<std::string> names;
+    while (struct dirent* e = readdir(d))
+    {
+        std::string n = e->d_name;
+        if (n != "." && n != "..") names.push_back(n);
+    }
+    closedir(d);
+    for (const auto& n : names) std::remove((std::string(dir) + "/" + n).c_str());
+}
 
 void note(const std::string& msg)
 {
@@ -61,6 +81,7 @@ brls::View* generalPane();
 brls::View* playbackPane();
 brls::View* streamingPane();
 brls::View* stremioPane();
+brls::View* addonsPane();
 brls::View* aboutPane();
 
 // ---------------------------------------------------------------------------
@@ -357,6 +378,126 @@ brls::View* streamingPane()
         tr("Once the buffer is comfortably ahead, cap the download speed instead "
         "of bursting \xE2\x80\x94 the bursts can stutter the system. Off by default.")));
 
+    // How early playback may start. Read when the next video opens.
+    int startSel = cfg.startBuffer == "fast" ? 0 : cfg.startBuffer == "safe" ? 2 : 1;
+    auto* startBuf = new brls::SelectorCell();
+    startBuf->init(tr("Start buffering"),
+                   { tr("Fast"), tr("Balanced (default)"), tr("Safe") }, startSel,
+                   [](int sel) {
+                       config::get().startBuffer =
+                           sel == 0 ? "fast" : sel == 2 ? "safe" : "balanced";
+                       config::save();
+                   });
+    list->addView(startBuf);
+    list->addView(caption(
+        tr("How much video is buffered before playback starts. Fast begins "
+           "sooner but may stutter on a weak source; Safe waits longer for fewer "
+           "pauses. A fast source starts early in every mode. Applies to the "
+           "next video.")));
+
+    auto* resumeLocal = new brls::BooleanCell();
+    resumeLocal->init(tr("Resume local videos"), cfg.resumeLocal, [](bool on) {
+        config::get().resumeLocal = on;
+        config::save();
+    });
+    list->addView(resumeLocal);
+    list->addView(caption(
+        tr("Videos from the Local tab pick up where you stopped. The positions "
+           "stay on the SD card.")));
+
+    auto* prewarm = new brls::BooleanCell();
+    prewarm->init(tr("Preload next episode"), cfg.prewarmNext, [](bool on) {
+        config::get().prewarmNext = on;
+        config::save();
+    });
+    list->addView(prewarm);
+    list->addView(caption(
+        tr("Near the end of a Stremio episode, fetch the info of the next one's "
+           "top sources so it starts sooner. A few small downloads, only while "
+           "the buffer is comfortable.")));
+
+    // Metadata of magnets already opened, kept so opening them again skips the
+    // search for peers and the metadata download.
+    auto* metaHdr = new brls::Header();
+    metaHdr->setTitle(tr("Metadata cache"));
+    list->addView(metaHdr);
+
+    auto* metaLbl = new AsyncLabel();
+    metaLbl->setText(tr("Reading..."));
+    metaLbl->setFontSize(16.0f);
+    metaLbl->setTextColor(theme::textDim());
+    metaLbl->setMargins(10.0f, 20.0f, 6.0f, 20.0f);
+    list->addView(metaLbl);
+
+    // Off the UI thread, like the poster cache: it is a stat() per entry.
+    auto readMetaSize = [metaLbl]() {
+        auto live = metaLbl->alive;
+        brls::async([metaLbl, live]() {
+            int count        = 0;
+            long long bytes  = 0;
+            torrent_meta_cache_stats(APPDATA_META, &count, &bytes);
+            brls::sync([metaLbl, live, count, bytes]() {
+                if (!*live) return;
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "%d \xC3\x97 %.1f MB",
+                              count, bytes / (1024.0 * 1024.0));
+                metaLbl->setText(std::string(buf) + tr(" on the SD card"));
+            });
+        });
+    };
+    readMetaSize();
+
+    auto* clearMeta = new brls::Button();
+    clearMeta->setText(tr("Clear metadata cache"));
+    clearMeta->setMargins(4.0f, 20.0f, 8.0f, 20.0f);
+    clearMeta->registerClickAction([metaLbl, readMetaSize](brls::View*) {
+        auto live = metaLbl->alive;
+        metaLbl->setText(tr("Clearing..."));
+        brls::async([live, readMetaSize]() {
+            torrent_meta_cache_clear(APPDATA_META);
+            brls::sync([live, readMetaSize]() {
+                note(tr("Metadata cache cleared. Magnets fetch their metadata "
+                        "again the next time they open."));
+                if (*live) readMetaSize();
+            });
+        });
+        return true;
+    });
+    list->addView(clearMeta);
+    list->addView(caption(
+        tr("Cleans itself past about 64 MB, dropping the oldest entries. Clearing "
+           "it only costs a slower first open of each magnet.")));
+
+    // One button for every cache the app keeps. Not the settings, the resume
+    // positions or the Stremio session -- only what can be fetched again.
+    auto* allHdr = new brls::Header();
+    allHdr->setTitle(tr("Storage"));
+    list->addView(allHdr);
+
+    auto* clearAll = new brls::Button();
+    clearAll->setText(tr("Clear all caches"));
+    clearAll->setMargins(8.0f, 20.0f, 8.0f, 20.0f);
+    clearAll->registerClickAction([metaLbl, readMetaSize](brls::View*) {
+        auto live = metaLbl->alive;
+        metaLbl->setText(tr("Clearing..."));
+        brls::async([live, readMetaSize]() {
+            stremio::clearPosterCache();
+            emptyDir(APPDATA_SUBS);
+            torrent_meta_cache_clear(APPDATA_META);
+            brls::sync([live, readMetaSize]() {
+                stremio::markLibraryStale();  // artwork reloads on return
+                note(tr("Posters, subtitles and metadata cleared. They download "
+                        "again when needed."));
+                if (*live) readMetaSize();
+            });
+        });
+        return true;
+    });
+    list->addView(clearAll);
+    list->addView(caption(
+        tr("Posters, downloaded subtitles and magnet metadata. Your settings, "
+           "resume positions and account stay.")));
+
     return pane;
 }
 
@@ -428,6 +569,421 @@ brls::View* stremioPane()
     });
     list->addView(clearCache);
 
+    return pane;
+}
+
+// ---------------------------------------------------------------------------
+// Addons: what the account has installed, and the public catalog to add more.
+// ---------------------------------------------------------------------------
+
+// State shared by the pane's callbacks. The views are owned by the pane; `alive`
+// says whether it is still on screen when a network answer lands.
+struct AddonsUi
+{
+    std::string authKey;
+    std::string query;
+    int filter = 0;  // 0 all, 1 streams, 2 subtitles, 3 metadata & catalogs, 4 torrent
+    std::vector<stremio::AddonEntry> catalog, installed;
+    std::vector<size_t> matches;  // indices into `catalog` for the current search
+    int renderGen     = 0;        // bumped per render; stale batches stop
+    bool catalogReady = false;
+    AsyncBox* installedBox  = nullptr;
+    AsyncBox* resultsBox    = nullptr;
+    brls::Label* status     = nullptr;
+    brls::Button* searchBtn = nullptr;
+    std::shared_ptr<bool> alive;
+};
+
+// The whole result list is drawn, a slice per frame so the screen never stalls
+// while hundreds of rows are built.
+constexpr size_t kAddonBatch = 20;
+
+std::string lowerStr(std::string s)
+{
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// What an addon does, in the terms that matter to this app.
+std::string addonTags(const stremio::AddonEntry& a, bool installed)
+{
+    std::string s;
+    auto add = [&](const std::string& t) {
+        if (!s.empty()) s += "  \xC2\xB7  ";
+        s += t;
+    };
+    if (installed) add(tr("Installed"));
+    if (a.hasStream)
+        add(stremio::isStreamAddonHidden(a.name) ? tr("Streams (not used)")
+            : a.p2p                              ? tr("Torrent streams")
+                                                 : tr("Streams"));
+    if (a.hasSubtitles) add(tr("Subtitles"));
+    if (a.hasMeta) add(tr("Metadata"));
+    if (a.hasCatalog && !a.hasStream) add(tr("Catalogs"));
+    if (a.configRequired) add(tr("Needs setup"));
+    if (a.adult) add("18+");
+    return s;
+}
+
+brls::Box* addonRow(const std::string& title, const std::string& detail, bool dim)
+{
+    auto* row = new brls::Box();
+    row->setAxis(brls::Axis::ROW);
+    row->setAlignItems(brls::AlignItems::CENTER);
+    row->setPadding(14.0f, 20.0f, 14.0f, 20.0f);
+    row->setMarginBottom(8.0f);
+    row->setCornerRadius(8.0f);
+    row->setBackgroundColor(theme::scrim(14));
+    row->setFocusable(true);
+    row->setHighlightCornerRadius(8.0f);
+
+    auto* name = new brls::Label();
+    name->setText(title);
+    name->setFontSize(19.0f);
+    name->setTextColor(dim ? theme::textDim() : theme::text());
+    name->setSingleLine(true);
+    name->setGrow(1.0f);
+    name->setMarginRight(20.0f);
+    row->addView(name);
+
+    auto* kind = new brls::Label();
+    kind->setText(detail);
+    kind->setFontSize(16.0f);
+    kind->setTextColor(theme::textDim());
+    kind->setSingleLine(true);
+    kind->setShrink(0.0f);
+    row->addView(kind);
+    return row;
+}
+
+bool addonIsInstalled(const AddonsUi& ui, const std::string& url)
+{
+    for (const auto& i : ui.installed)
+        if (i.transportUrl == url) return true;
+    return false;
+}
+
+bool addonMatches(const AddonsUi& ui, const stremio::AddonEntry& a,
+                  const std::vector<std::string>& terms)
+{
+    switch (ui.filter)
+    {
+        case 1: if (!a.hasStream) return false; break;
+        case 2: if (!a.hasSubtitles) return false; break;
+        case 3: if (!(a.hasMeta || a.hasCatalog)) return false; break;
+        case 4: if (!(a.hasStream && a.p2p)) return false; break;
+        default: break;
+    }
+    if (terms.empty()) return true;
+    std::string hay = a.name + " " + a.description;
+    for (const auto& t : a.types) hay += " " + t;
+    hay = lowerStr(hay);
+    for (const auto& t : terms)
+        if (hay.find(t) == std::string::npos) return false;
+    return true;
+}
+
+void renderInstalled(const std::shared_ptr<AddonsUi>& ui);
+void reloadInstalled(const std::shared_ptr<AddonsUi>& ui);
+void renderResults(const std::shared_ptr<AddonsUi>& ui);
+
+// After an install or a remove: re-read the account, rebuild both lists, and only
+// THEN tell the user. The order matters. The dialog that asked "Remove?" had the
+// row focused when it opened, and borealis keeps a raw pointer to that row to hand
+// the focus back when a dialog closes. Rebuilding the lists frees the rows, so
+// doing it while the result dialog is up left that pointer dangling and the app
+// crashed the moment the user dismissed it. Here the focus is parked on a button
+// outside the lists first, and the dialog opens only once the rows are rebuilt.
+void finishChange(const std::shared_ptr<AddonsUi>& ui, const std::string& message)
+{
+    stremio::fetchInstalledAddonsAsync(ui->authKey,
+                                       [ui, message](stremio::AddonListResult r) {
+        if (!*ui->alive) return;
+        if (r.ok) ui->installed = r.addons;
+        brls::Application::giveFocus(ui->searchBtn);
+        renderInstalled(ui);
+        renderResults(ui);
+        note(message);
+    });
+}
+
+void confirmRemove(const std::shared_ptr<AddonsUi>& ui, const stremio::AddonEntry& a)
+{
+    if (a.isProtected)
+    {
+        note(tr("Stremio protects this addon: it cannot be removed."));
+        return;
+    }
+    auto* d = new brls::Dialog(tr("Remove ") + a.name +
+                               tr(" from your Stremio account? It disappears on "
+                                  "your other devices too."));
+    d->addButton(tr("Remove"), [ui, a]() {
+        ui->status->setText(tr("Removing..."));
+        stremio::removeAddonAsync(ui->authKey, a.transportUrl,
+                                  [ui, a](stremio::AddonOpResult r) {
+            if (!*ui->alive) return;
+            finishChange(ui, r.ok ? a.name + tr(" was removed.")
+                                  : tr("Could not remove it: ") + r.error);
+        });
+    });
+    d->addButton(tr("Cancel"), []() {});
+    d->open();
+}
+
+void confirmInstall(const std::shared_ptr<AddonsUi>& ui, const stremio::AddonEntry& a)
+{
+    if (addonIsInstalled(*ui, a.transportUrl))
+    {
+        note(a.name + tr(" is already installed."));
+        return;
+    }
+    std::string msg = a.name;
+    if (!a.version.empty()) msg += "  v" + a.version;
+    if (!a.description.empty())
+    {
+        std::string d = a.description;
+        if (d.size() > 260) d = d.substr(0, 257) + "...";
+        msg += "\n\n" + d;
+    }
+    if (a.hasStream && !a.p2p)
+        msg += "\n\n" + std::string(tr("This app plays torrent sources only; "
+                                        "direct-link streams are skipped."));
+    if (stremio::isStreamAddonHidden(a.name))
+        msg += "\n\n" + std::string(tr("This app ignores this addon's streams."));
+    if (a.configRequired)
+        msg += "\n\n" + std::string(tr("It needs to be set up on the web first, "
+                                        "so it returns nothing until then."));
+    else if (a.configurable)
+        msg += "\n\n" + std::string(tr("It can be configured on the web; this "
+                                        "installs it with its default settings."));
+
+    auto* d = new brls::Dialog(msg);
+    d->addButton(tr("Install"), [ui, a]() {
+        ui->status->setText(tr("Installing..."));
+        stremio::installAddonAsync(ui->authKey, a, [ui, a](stremio::AddonOpResult r) {
+            if (!*ui->alive) return;
+            finishChange(ui, r.ok ? a.name + tr(" was installed. Its sources show "
+                                                "up the next time you look for "
+                                                "them.")
+                                  : tr("Could not install it: ") + r.error);
+        });
+    });
+    d->addButton(tr("Cancel"), []() {});
+    d->open();
+}
+
+void renderInstalled(const std::shared_ptr<AddonsUi>& ui)
+{
+    if (!*ui->alive) return;
+    ui->installedBox->clearViews();
+    for (size_t i = 0; i < ui->installed.size(); i++)
+    {
+        const auto& a = ui->installed[i];
+        auto* row     = addonRow(a.name, addonTags(a, false), false);
+        row->registerClickAction([ui, i](brls::View*) {
+            if (i < ui->installed.size()) confirmRemove(ui, ui->installed[i]);
+            return true;
+        });
+        ui->installedBox->addView(row);
+    }
+    if (ui->installed.empty())
+    {
+        auto* none = new brls::Label();
+        none->setText(tr("None yet. Find some below."));
+        none->setFontSize(16.0f);
+        none->setTextColor(theme::textMuted());
+        ui->installedBox->addView(none);
+    }
+}
+
+void reloadInstalled(const std::shared_ptr<AddonsUi>& ui)
+{
+    stremio::fetchInstalledAddonsAsync(ui->authKey, [ui](stremio::AddonListResult r) {
+        if (!*ui->alive) return;
+        if (!r.ok)
+        {
+            ui->installedBox->clearViews();
+            auto* err = new brls::Label();
+            err->setText(tr("Could not read them: ") + r.error);
+            err->setFontSize(16.0f);
+            err->setTextColor(theme::textWarn());
+            ui->installedBox->addView(err);
+            return;
+        }
+        ui->installed = r.addons;
+        renderInstalled(ui);
+        renderResults(ui);  // the "Installed" tags
+    });
+}
+
+// One slice of the result rows. A newer render (bumped renderGen) or a pane that
+// is gone ends the chain.
+void renderBatch(const std::shared_ptr<AddonsUi>& ui, int gen, size_t next)
+{
+    if (!*ui->alive || gen != ui->renderGen) return;
+    size_t end = std::min(next + kAddonBatch, ui->matches.size());
+    for (size_t k = next; k < end; k++)
+    {
+        size_t idx    = ui->matches[k];
+        const auto& a = ui->catalog[idx];
+        bool have     = addonIsInstalled(*ui, a.transportUrl);
+        auto* row     = addonRow(a.name, addonTags(a, have), have);
+        row->registerClickAction([ui, idx](brls::View*) {
+            if (idx < ui->catalog.size()) confirmInstall(ui, ui->catalog[idx]);
+            return true;
+        });
+        ui->resultsBox->addView(row);
+    }
+    if (end < ui->matches.size())
+        brls::sync([ui, gen, end]() { renderBatch(ui, gen, end); });
+}
+
+void renderResults(const std::shared_ptr<AddonsUi>& ui)
+{
+    if (!*ui->alive || !ui->catalogReady) return;
+    ui->resultsBox->clearViews();
+    int gen = ++ui->renderGen;
+
+    std::vector<std::string> terms;
+    {
+        std::string q = lowerStr(ui->query), cur;
+        for (char c : q)
+        {
+            if (c == ' ')
+            {
+                if (!cur.empty()) terms.push_back(cur);
+                cur.clear();
+            }
+            else
+                cur += c;
+        }
+        if (!cur.empty()) terms.push_back(cur);
+    }
+
+    ui->matches.clear();
+    for (size_t i = 0; i < ui->catalog.size(); i++)
+        if (addonMatches(*ui, ui->catalog[i], terms)) ui->matches.push_back(i);
+
+    char b[96];
+    if (ui->matches.empty())
+        std::snprintf(b, sizeof(b), "%s", tr("Nothing matches."));
+    else
+        std::snprintf(b, sizeof(b), "%d %s", (int)ui->matches.size(), tr("addons"));
+    ui->status->setText(b);
+
+    renderBatch(ui, gen, 0);
+}
+
+void loadCatalog(const std::shared_ptr<AddonsUi>& ui, bool refresh)
+{
+    ui->status->setText(tr("Loading the catalog..."));
+    stremio::fetchAddonCatalogAsync(refresh, [ui](stremio::AddonListResult r) {
+        if (!*ui->alive) return;
+        if (!r.ok)
+        {
+            ui->status->setText(tr("Could not load the catalog: ") + r.error);
+            return;
+        }
+        ui->catalog      = r.addons;
+        ui->catalogReady = true;
+        renderResults(ui);
+    });
+}
+
+brls::View* addonsPane()
+{
+    brls::Box* list = nullptr;
+    auto* pane      = newPane(&list);
+
+    std::string key = stremio::loadAuthKey();
+    if (key.empty())
+    {
+        list->addView(caption(
+            tr("Sign in to Stremio first (the profile button on the home screen), "
+               "then come back here to manage addons.")));
+        return pane;
+    }
+
+    auto ui     = std::make_shared<AddonsUi>();
+    ui->authKey = key;
+
+    auto* hdr1 = new brls::Header();
+    hdr1->setTitle(tr("Installed addons"));
+    list->addView(hdr1);
+    ui->installedBox = new AsyncBox();
+    ui->installedBox->setAxis(brls::Axis::COLUMN);
+    ui->installedBox->setPadding(0.0f, 0.0f, 8.0f, 0.0f);
+    list->addView(ui->installedBox);
+    ui->alive = ui->installedBox->alive;
+    {
+        auto* pending = new brls::Label();
+        pending->setText(tr("Reading the account's addons..."));
+        pending->setFontSize(16.0f);
+        pending->setTextColor(theme::textMuted());
+        ui->installedBox->addView(pending);
+    }
+    list->addView(caption(
+        tr("Select an addon to remove it. This changes your Stremio account, so it "
+           "applies on your other devices too. A copy of the previous list is kept "
+           "in addons-backup.json.")));
+
+    auto* hdr2 = new brls::Header();
+    hdr2->setTitle(tr("Find addons"));
+    list->addView(hdr2);
+
+    ui->searchBtn = new brls::Button();
+    ui->searchBtn->setText(tr("Search the catalog"));
+    ui->searchBtn->setMargins(4.0f, 20.0f, 8.0f, 20.0f);
+    ui->searchBtn->registerClickAction([ui](brls::View*) {
+        brls::Application::getImeManager()->openForText(
+            [ui](std::string out) {
+                if (!*ui->alive) return;
+                ui->query = out;
+                ui->searchBtn->setText(out.empty()
+                                           ? std::string(tr("Search the catalog"))
+                                           : std::string(tr("Search: ")) + out);
+                renderResults(ui);
+            },
+            tr("Search addons"), "", 64, ui->query);
+        return true;
+    });
+    list->addView(ui->searchBtn);
+
+    auto* filter = new brls::SelectorCell();
+    filter->init(tr("Show"),
+                 { tr("All"), tr("Streams"), tr("Subtitles"),
+                   tr("Metadata and catalogs"), tr("Torrent sources") },
+                 0, [ui](int sel) {
+                     ui->filter = sel;
+                     renderResults(ui);
+                 });
+    list->addView(filter);
+
+    ui->status = new brls::Label();
+    ui->status->setFontSize(16.0f);
+    ui->status->setTextColor(theme::textMuted());
+    ui->status->setMargins(6.0f, 20.0f, 6.0f, 20.0f);
+    list->addView(ui->status);
+
+    ui->resultsBox = new AsyncBox();
+    ui->resultsBox->setAxis(brls::Axis::COLUMN);
+    list->addView(ui->resultsBox);
+
+    auto* reload = new brls::Button();
+    reload->setText(tr("Reload the catalog"));
+    reload->setMargins(8.0f, 20.0f, 8.0f, 20.0f);
+    reload->registerClickAction([ui](brls::View*) {
+        loadCatalog(ui, true);
+        return true;
+    });
+    list->addView(reload);
+    list->addView(caption(
+        tr("The catalog is Stremio's public list of community addons. It includes "
+           "addons of every kind; what each one serves is up to its author. Only "
+           "torrent sources play in this app.")));
+
+    reloadInstalled(ui);
+    loadCatalog(ui, false);
     return pane;
 }
 
@@ -571,6 +1127,7 @@ brls::View* SettingsActivity::createContentView()
     tabs->addTab(tr("Playback"), [] { return playbackPane(); });
     tabs->addTab(tr("Streaming"), [] { return streamingPane(); });
     tabs->addTab("Stremio", [] { return stremioPane(); });
+    tabs->addTab(tr("Addons"), [] { return addonsPane(); });
     tabs->addTab(tr("About"), [] { return aboutPane(); });
 
     auto* frame = new brls::AppletFrame();

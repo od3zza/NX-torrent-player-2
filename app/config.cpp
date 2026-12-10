@@ -260,6 +260,9 @@ void load()
     cfg.accent       = readStr(body, "accent", cfg.accent);
     cfg.themeVariant = readStr(body, "themeVariant", cfg.themeVariant);
     cfg.listStyle    = readStr(body, "listStyle", cfg.listStyle);
+    cfg.startBuffer  = readStr(body, "startBuffer", cfg.startBuffer);
+    cfg.resumeLocal  = readBool(body, "resumeLocal", cfg.resumeLocal);
+    cfg.prewarmNext  = readBool(body, "prewarmNext", cfg.prewarmNext);
 
     cfg.dockedUiWidth = knownWidth(readInt(body, "dockedUiWidth", cfg.dockedUiWidth),
                                    cfg.dockedUiWidth);
@@ -299,7 +302,10 @@ bool save()
                  "  \"language\": \"%s\",\n"
                  "  \"accent\": \"%s\",\n"
                  "  \"themeVariant\": \"%s\",\n"
-                 "  \"listStyle\": \"%s\"\n"
+                 "  \"listStyle\": \"%s\",\n"
+                 "  \"startBuffer\": \"%s\",\n"
+                 "  \"resumeLocal\": %s,\n"
+                 "  \"prewarmNext\": %s\n"
                  "}\n",
                  cfg.startupTab == Tab::STREMIO ? "stremio" : "local",
                  cfg.logging ? "true" : "false", cfg.hide4k ? "true" : "false",
@@ -310,7 +316,9 @@ bool save()
                  cfg.hwDecode ? "true" : "false",
                  cfg.audioBoost ? "true" : "false", cfg.dockedUiWidth,
                  cfg.handheldUiWidth, cfg.language.c_str(), cfg.accent.c_str(),
-                 cfg.themeVariant.c_str(), cfg.listStyle.c_str());
+                 cfg.themeVariant.c_str(), cfg.listStyle.c_str(),
+                 cfg.startBuffer.c_str(), cfg.resumeLocal ? "true" : "false",
+                 cfg.prewarmNext ? "true" : "false");
     std::fclose(f);
     return true;
 }

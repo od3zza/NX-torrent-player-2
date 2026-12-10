@@ -63,6 +63,13 @@
 #define MAX_SESS         24     // live peers; bounded by the socket buffer pool
 #define MAX_CONNECTING   12     // slots allowed to sit in a pending connect
 #define DIAL_STOP_LIVE   16     // enough live sessions: stop dialing new peers
+// Cold start: with almost no live peer, dial wider for a short while. Most of
+// the pool is dead or firewalled, so more attempts in parallel is what finds
+// the first good peers sooner. Bounded so connecting + live stays under
+// MAX_SESS (the socket pool limit): live < BOOT_LIVE, connecting <= this.
+#define MAX_CONNECTING_BOOT 16
+#define BOOT_LIVE        4
+#define BOOT_SECS        30
 #define CONNECT_SECS     2      // outbound SYN patience
 #define PREHS_SECS       10     // connected but no handshake yet
 #define IDLE_SECS        130    // handshaked, nothing received (see header)
@@ -77,7 +84,19 @@
 #define SLOW_MEASURE_SECS 5          // download time before a session's rate counts
 #define SLOW_FACTOR_CRIT  4          // take over only if this much faster than the owner
 
-#define DEPTH            48     // fixed request pipeline, in blocks (~768 KB)
+// Request pipeline per session, in blocks. It used to be a flat 48 (~768 KB) for
+// every peer. Now it follows the peer's own measured rate: enough requests in
+// flight to cover DEPTH_HORIZON_MS of its data, so a fast peer keeps its link
+// full (more in flight than 48 when the round-trip is long) and a slow one does
+// not park hundreds of KB of requests it will take seconds to answer. The floor
+// stays high on purpose: a peer whose RTT exceeds the horizon would otherwise
+// see its depth -- and so its measured rate -- shrink in a loop. The ceiling is
+// kept near the old value because every block in flight is socket buffer the
+// libnx pool has to find (see MAX_SESS).
+#define DEPTH_START      32     // peer not metered yet
+#define DEPTH_MIN        24
+#define DEPTH_MAX        64
+#define DEPTH_HORIZON_MS 600
 
 // RAM for in-flight piece buffers; bounds how many pieces are open at once. The
 // budget is in BYTES: the floor is only there to keep a tiny bit of pipelining,
@@ -246,6 +265,7 @@ struct torrentfs {
     bool netloop_started, writer_started, discovery_started;
 
     u64 freq;
+    u64 open_tick;             // when this torrent was opened (cold-start window)
 
     // Calm / governor.
     int backlog_ms;            // written by the app thread, read racily
@@ -564,14 +584,34 @@ static bool discovery_wait(torrentfs *t) {
     return false;
 }
 
+// DHT lookup on its own thread: it used to start only after the tracker announce
+// had joined, i.e. after the slowest tracker timed out (several seconds with a
+// dead one in the list). Both feed add_peers_cb as soon as peers arrive.
+static void dht_thread_main(void *arg) {
+    torrentfs *t = arg;
+    char e[128];
+    dht_find_peers(t->meta.info_hash, 100, 15000, add_peers_cb, t, &t->stop, e,
+                   sizeof(e));
+}
+
 static void discovery_main(void *arg) {
     torrentfs *t = arg;
     char e[128];
     do {
+        Thread dht;
+        bool dht_started = false;
+        if (threadCreate(&dht, dht_thread_main, t, NULL, 0x20000, 0x2C, -2) == 0) {
+            if (threadStart(&dht) == 0) dht_started = true;
+            else threadClose(&dht);
+        }
         torrent_announce_cb(&t->meta, add_peers_cb, t, &t->stop, e, sizeof(e));
+        if (dht_started) {
+            threadWaitForExit(&dht);
+            threadClose(&dht);
+        } else if (!t->stop) {
+            dht_thread_main(t);   // thread would not start: run it inline
+        }
         if (t->stop) break;
-        dht_find_peers(t->meta.info_hash, 100, 15000, add_peers_cb, t,
-                       &t->stop, e, sizeof(e));
     } while (discovery_wait(t));
 }
 
@@ -869,12 +909,21 @@ static void claim_piece(torrentfs *t, sess *s, int sid) {
 }
 
 // Keep the pipeline full for the session's claimed piece.
+static int sess_depth(const sess *s) {
+    if (s->rate_start == 0 || s->rate <= 0.0) return DEPTH_START;
+    int d = (int)(s->rate * DEPTH_HORIZON_MS / 1000.0 / BLOCK_LEN);
+    if (d < DEPTH_MIN) d = DEPTH_MIN;
+    if (d > DEPTH_MAX) d = DEPTH_MAX;
+    return d;
+}
+
 static void fill_pipeline(torrentfs *t, sess *s) {
     if (s->claim < 0 || s->nb.choked) return;
     aq_entry *a = aq_find(t, s->claim);
     if (!a) { s->claim = -1; return; }
     int64_t plen = torrent_piece_len(&t->meta, s->claim);
-    while (s->out_n < DEPTH && a->next_req < a->nblocks) {
+    int depth = sess_depth(s);
+    while (s->out_n < depth && a->next_req < a->nblocks) {
         int b = a->next_req;
         if (a->req[b]) { a->next_req++; continue; }
         uint8_t pl[12];
@@ -1175,6 +1224,7 @@ static void steer_peers(torrentfs *t, u64 now) {
 static void netloop_main(void *arg) {
     torrentfs *t = arg;
     u64 last_upkeep = 0;
+    u64 last_fast   = 0;
 
     while (!t->stop) {
         hb_beat(t, HB_NET);
@@ -1254,11 +1304,6 @@ static void netloop_main(void *arg) {
                 }
             }
             t->st_bf_empty = bf_empty;
-            while (t->st_live < DIAL_STOP_LIVE && connecting < MAX_CONNECTING) {
-                if (!sess_dial(t, now)) break;
-                connecting++;
-            }
-
             // Seek preemption: if the playhead has moved so a session's piece is
             // no longer in the streaming window, drop that claim so the session
             // re-targets the new window instead of finishing a piece the player
@@ -1290,6 +1335,28 @@ static void netloop_main(void *arg) {
                     s->claim = -1;
                     s->out_n = 0;
                 }
+            }
+
+        }
+
+        // Fast tick (~100 ms): dial new peers and hand pieces to idle unchoked
+        // sessions. These used to run only in the 500 ms upkeep above, so every
+        // freshly connected peer sat idle for up to half a second before its
+        // first request, and a failed dial was replaced just as slowly -- on a
+        // cold start that is a handful of dead seconds before the first byte.
+        if (now - last_fast > t->freq / 10) {
+            last_fast = now;
+
+            int connecting = 0;
+            for (int i = 0; i < MAX_SESS; i++)
+                if (t->S[i].active && t->S[i].connecting) connecting++;
+            int max_conn = MAX_CONNECTING;
+            if (t->st_live < BOOT_LIVE &&
+                now - t->open_tick < (u64)BOOT_SECS * t->freq)
+                max_conn = MAX_CONNECTING_BOOT;
+            while (t->st_live < DIAL_STOP_LIVE && connecting < max_conn) {
+                if (!sess_dial(t, now)) break;
+                connecting++;
             }
 
             // Claims for idle unchoked sessions, within the calm budget.
@@ -1327,7 +1394,7 @@ static void netloop_main(void *arg) {
         }
 
         u64 lt0 = armGetSystemTick();
-        int pr = poll(pfd, (nfds_t)n, 200);
+        int pr = poll(pfd, (nfds_t)n, 50);
         lat_add(t, LAT_POLL, lt0);
         if (pr <= 0) continue;
 
@@ -1373,6 +1440,7 @@ torrentfs *torrentfs_open_file(const char *source, const char *cache_path,
     for (int i = 0; i < AQ_MAX; i++) t->aq[i].idx = -1;
     for (int i = 0; i < MAX_SESS; i++) t->S[i].claim = -1;
     t->freq     = armGetSystemTickFreq();
+    t->open_tick = armGetSystemTick();
     t->ram_mode = g_ram_stream != 0;   // latched for this torrent's lifetime
 
     peer_addr seed_peers[80];

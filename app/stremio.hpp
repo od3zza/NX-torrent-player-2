@@ -53,6 +53,13 @@ struct LibItem
     bool removed = false;
     bool temp    = false;
 
+    // Where this item's own metadata (episodes, synopsis) lives when it did not
+    // come from Cinemeta: the base of the addon whose catalog listed it. Empty =
+    // Cinemeta, which is right for every IMDB id ("tt..."). Anime and other
+    // catalogs use ids Cinemeta has never heard of, and only their own addon can
+    // say what episodes they have.
+    std::string metaBase;
+
     // 0..1 through the last watched video, or -1 when there is nothing to show.
     double progress() const
     {
@@ -60,6 +67,16 @@ struct LibItem
         double p = timeOffsetMs / durationMs;
         return p > 1.0 ? 1.0 : p;
     }
+};
+
+// One browsable catalog of an installed addon, for the Discover tab.
+struct DiscoverCat
+{
+    std::string addon;  // the addon's name, to tell equal catalog names apart
+    std::string base;   // its endpoint, minus "/manifest.json"
+    std::string type;   // "movie", "series", "anime", ...
+    std::string id;
+    std::string name;
 };
 
 // Reports a playback position to the account ("continue watching"). Reads the
@@ -355,6 +372,10 @@ std::string blurredPosterPath(const std::string& posterPath);
 // network again. Sign out / sign in as another account. Also drops the meta
 // cache below.
 void clearAddonCache();
+// Bumped every time the cache above is dropped, i.e. whenever the account's
+// addons may have changed. A screen built from them compares it to know when its
+// copy has gone stale.
+int addonsRevision();
 
 // Forgets every cached meta answer. fetchMetaAsync keeps them for the session
 // so that walking a season costs no network -- see the note at its definition.
@@ -427,6 +448,7 @@ class StremioTab : public brls::Box
         ContinueWatching = 0,
         PopularMovies,
         PopularSeries,
+        Discover,
         Library,
         Search,
         COUNT
@@ -471,8 +493,19 @@ class StremioTab : public brls::Box
     brls::Box* buildSeeMoreRow(const std::string& title,
                                std::vector<stremio::LibItem> all,
                                std::string catType, std::string catId);
+    // catBase: the addon the catalog belongs to; empty = Cinemeta, which is what
+    // the Popular / Featured strips use.
     void openSection(std::string title, std::vector<stremio::LibItem> items,
-                     std::string catType, std::string catId);
+                     std::string catType, std::string catId,
+                     std::string catBase = std::string());
+
+    // The Discover tab: every catalog the account's addons publish, grouped by
+    // type, each opening the same full-screen section the See More tiles do.
+    void renderDiscover();
+    void openDiscoverCatalog(const stremio::DiscoverCat& c);
+    std::vector<stremio::DiscoverCat> discoverCats;
+    bool discoverLoaded = false, discoverAsked = false;
+    int discoverRevision = -1;
     // "movie" or "series" for the view we are on -- the type half of every
     // catalog request the Popular views make.
     const char* catalogType() const;

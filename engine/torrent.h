@@ -96,6 +96,16 @@ int torrent_load_from_metadata(torrent_meta *t, uint8_t *metadata, size_t len,
                                char *const *trackers, int tracker_count,
                                char *err, size_t errlen);
 
+// Metadata cache: a magnet's info dict, kept per info hash so a second open skips
+// the tracker + BEP 9 round-trips. Set the directory once at startup (created if
+// missing); without it nothing is cached. Entries are re-verified against the
+// hash on read and pruned oldest-first past ~64 MB.
+void torrent_meta_cache_set_dir(const char *dir);
+// Counts entries / bytes in `dir` (out params optional). Returns the entry count.
+int  torrent_meta_cache_stats(const char *dir, int *count, long long *bytes);
+// Deletes every cached entry in `dir`. Returns how many files were removed.
+int  torrent_meta_cache_clear(const char *dir);
+
 void torrent_unload(torrent_meta *t);
 
 // Optional debug logger; if set, torrent_announce reports each tracker's result
@@ -105,6 +115,11 @@ void torrent_set_log(void (*fn)(const char *msg));
 // Announce to all trackers in parallel, merging unique peers into `peers`.
 // Returns the peer count, or -1 on failure. Blocks until every tracker answers
 // or times out (used by magnet metadata fetch).
+// Like torrent_announce, but stops waiting for slow trackers once `enough` peers
+// have arrived, or `grace_ms` after the first peer (whichever is first).
+int torrent_announce_fast(const torrent_meta *t, peer_addr *peers, int max_peers,
+                          int enough, int grace_ms, char *err, size_t errlen);
+
 int torrent_announce(const torrent_meta *t, peer_addr *peers, int max_peers,
                      char *err, size_t errlen);
 

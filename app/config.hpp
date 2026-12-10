@@ -114,6 +114,22 @@ struct Config
     // trade is that nothing is persisted and seeking far back re-downloads, and
     // it needs a full-RAM launch. Applies to the next video.
     bool ramStream = true;
+
+    // How soon playback starts once a video is loaded: "fast" (starts on a
+    // thin buffer, may stutter on a weak swarm), "balanced" (default) or "safe"
+    // (waits for a fuller buffer). Anything else behaves as "balanced". Read
+    // when the next video opens.
+    std::string startBuffer = "balanced";
+
+    // Resume local videos (.torrent / magnet from the Local tab) where they were
+    // left, the way the Stremio tab does from the account. Nothing leaves the
+    // console: positions live in resume.tsv on the SD card.
+    bool resumeLocal = true;
+
+    // Near the end of a Stremio episode, quietly look up the next episode's top
+    // sources and fetch their metadata, so whichever you pick opens at once. A
+    // handful of small network calls while the buffer is already comfortable.
+    bool prewarmNext = true;
 };
 
 // The live settings. Mutate, then call save().

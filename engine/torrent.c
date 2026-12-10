@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utime.h>
 
 #include <switch.h>
 #include <curl/curl.h>
@@ -279,6 +283,163 @@ int torrent_load_magnet(torrent_meta *t, const char *magnet_uri,
     return torrent_load_magnet_peers(t, magnet_uri, NULL, 0, NULL, err, errlen);
 }
 
+//-----------------------------------------------------------------------------
+// Metadata cache.
+//
+// A magnet's info dict (what BEP 9 pulls from peers) is fixed for a given info
+// hash, yet it used to be fetched again on every open -- announce to the
+// trackers, connect, ask for the pieces of metadata: seconds spent on bytes we
+// already had last time. Each fetched info dict is now kept as <dir>/<hash>.meta
+// and re-checked against the hash on the way back in, so a corrupt or foreign
+// file can only cost a re-fetch, never a wrong torrent.
+//-----------------------------------------------------------------------------
+
+#define META_CACHE_MAX_BYTES (64LL << 20)   // prune above this...
+#define META_CACHE_LOW_BYTES (48LL << 20)   // ...down to this (oldest first)
+#define META_CACHE_MAX_FILE  (16 << 20)
+
+static char s_meta_dir[256];
+
+void torrent_meta_cache_set_dir(const char *dir) {
+    if (!dir) { s_meta_dir[0] = 0; return; }
+    snprintf(s_meta_dir, sizeof(s_meta_dir), "%s", dir);
+    mkdir(s_meta_dir, 0777);   // already there is fine
+}
+
+static void meta_cache_path(const char *dir, const uint8_t h[20], const char *ext,
+                            char *out, size_t n) {
+    char hex[41];
+    for (int i = 0; i < 20; i++) snprintf(hex + i * 2, 3, "%02x", h[i]);
+    snprintf(out, n, "%s/%s%s", dir, hex, ext);
+}
+
+// Returns a malloc'd info dict whose SHA-1 matches `h`, or NULL.
+static uint8_t *meta_cache_read(const uint8_t h[20], size_t *len) {
+    if (!s_meta_dir[0]) return NULL;
+    char path[320];
+    meta_cache_path(s_meta_dir, h, ".meta", path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > META_CACHE_MAX_FILE) { fclose(f); return NULL; }
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        fclose(f);
+        free(buf);
+        return NULL;
+    }
+    fclose(f);
+    uint8_t got[20];
+    mbedtls_sha1(buf, (size_t)sz, got);
+    if (memcmp(got, h, 20) != 0) {   // damaged: drop it, the caller re-fetches
+        free(buf);
+        remove(path);
+        return NULL;
+    }
+    utime(path, NULL);               // "recently used" for the pruning order
+    *len = (size_t)sz;
+    return buf;
+}
+
+typedef struct { char name[64]; long long size; time_t mtime; } mc_entry;
+
+static int mc_cmp_old_first(const void *a, const void *b) {
+    time_t x = ((const mc_entry *)a)->mtime, y = ((const mc_entry *)b)->mtime;
+    return x < y ? -1 : x > y;
+}
+
+static int mc_is_meta(const char *n) {
+    size_t l = strlen(n);
+    return l > 5 && strcmp(n + l - 5, ".meta") == 0;
+}
+
+// Lists the cache's .meta files. Caller frees. Returns the count.
+static int mc_scan(const char *dir, mc_entry **out, long long *total) {
+    *out = NULL;
+    *total = 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int cap = 64, n = 0;
+    mc_entry *e = malloc(sizeof(*e) * cap);
+    struct dirent *de;
+    while (e && (de = readdir(d)) != NULL) {
+        if (!mc_is_meta(de->d_name) || strlen(de->d_name) >= sizeof(e->name))
+            continue;
+        char path[320];
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (n == cap) {
+            mc_entry *g = realloc(e, sizeof(*e) * (cap *= 2));
+            if (!g) break;
+            e = g;
+        }
+        snprintf(e[n].name, sizeof(e[n].name), "%s", de->d_name);
+        e[n].size  = (long long)st.st_size;
+        e[n].mtime = st.st_mtime;
+        *total += e[n].size;
+        n++;
+    }
+    closedir(d);
+    *out = e;
+    return n;
+}
+
+static void meta_cache_prune(void) {
+    mc_entry *e;
+    long long total;
+    int n = mc_scan(s_meta_dir, &e, &total);
+    if (n > 0 && total > META_CACHE_MAX_BYTES) {
+        qsort(e, (size_t)n, sizeof(*e), mc_cmp_old_first);
+        for (int i = 0; i < n && total > META_CACHE_LOW_BYTES; i++) {
+            char path[320];
+            snprintf(path, sizeof(path), "%s/%s", s_meta_dir, e[i].name);
+            if (remove(path) == 0) total -= e[i].size;
+        }
+    }
+    free(e);
+}
+
+static void meta_cache_write(const uint8_t h[20], const uint8_t *data, size_t len) {
+    if (!s_meta_dir[0] || !data || len == 0 || len > META_CACHE_MAX_FILE) return;
+    char path[320], tmp[330];
+    meta_cache_path(s_meta_dir, h, ".meta", path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    size_t w = fwrite(data, 1, len, f);
+    fclose(f);
+    if (w != len) { remove(tmp); return; }
+    remove(path);                    // rename over an existing file is not portable
+    if (rename(tmp, path) != 0) { remove(tmp); return; }
+    meta_cache_prune();
+}
+
+int torrent_meta_cache_stats(const char *dir, int *count, long long *bytes) {
+    mc_entry *e;
+    long long total;
+    int n = mc_scan(dir, &e, &total);
+    free(e);
+    if (count) *count = n;
+    if (bytes) *bytes = total;
+    return n;
+}
+
+int torrent_meta_cache_clear(const char *dir) {
+    mc_entry *e;
+    long long total;
+    int n = mc_scan(dir, &e, &total), removed = 0;
+    for (int i = 0; i < n; i++) {
+        char path[320];
+        snprintf(path, sizeof(path), "%s/%s", dir, e[i].name);
+        if (remove(path) == 0) removed++;
+    }
+    free(e);
+    return removed;
+}
+
 int torrent_load_magnet_peers(torrent_meta *t, const char *magnet_uri,
                               peer_addr *out, int max, int *out_n,
                               char *err, size_t errlen) {
@@ -296,6 +457,28 @@ int torrent_load_magnet_peers(torrent_meta *t, const char *magnet_uri,
         torrent_meta_state = META_FAIL;
         return -1;
     }
+    // Seen this info hash before? Then there is nothing to fetch: no tracker
+    // round-trip, no metadata exchange. The caller finds its peers through the
+    // normal discovery thread while the download is already being set up.
+    {
+        size_t clen = 0;
+        uint8_t *cached = meta_cache_read(m.info_hash, &clen);
+        if (cached) {
+            int crc = torrent_load_from_metadata(t, cached, clen, m.info_hash,
+                                                 m.trackers, m.tracker_count, err,
+                                                 errlen);
+            if (crc == 0) {
+                magnet_free(&m);
+                torrent_meta_state = META_DONE;
+                tlog("metadata: cache hit (%zu bytes)", clen);
+                return 0;
+            }
+            // torrent_load_from_metadata freed `cached` on failure; fall through
+            // and fetch it the regular way.
+            memset(t, 0, sizeof(*t));
+        }
+    }
+
     if (m.tracker_count == 0) {
         magnet_free(&m);
         torrent_meta_state = META_FAIL;
@@ -315,7 +498,8 @@ int torrent_load_magnet_peers(torrent_meta *t, const char *magnet_uri,
 
     torrent_meta_state = META_ANNOUNCE;
     peer_addr peers[80];
-    int n = torrent_announce(&stub, peers, 80, err, errlen);
+    // 20 peers is plenty for BEP 9; after the first answer give the rest 1.5 s.
+    int n = torrent_announce_fast(&stub, peers, 80, 20, 1500, err, errlen);
     // stub trackers are borrowed from the magnet; do not unload it.
     if (n <= 0) {
         magnet_free(&m);
@@ -384,6 +568,8 @@ int torrent_load_magnet_peers(torrent_meta *t, const char *magnet_uri,
         memcpy(out, peers, (size_t)c * sizeof(peers[0]));
         *out_n = c;
     }
+
+    meta_cache_write(m.info_hash, metadata, meta_len);   // hash already verified
 
     int rc = torrent_load_from_metadata(t, metadata, meta_len, m.info_hash,
                                         m.trackers, m.tracker_count, err, errlen);
@@ -680,6 +866,7 @@ typedef struct {
 
     Thread thread;
     bool has_thread;
+    volatile bool done;   // set when the announce returned (early-stop polling)
 } ajob;
 
 static void announce_thread(void *arg) {
@@ -699,10 +886,31 @@ static void announce_thread(void *arg) {
 
     // Hand the peers over immediately so callers don't wait for slow trackers.
     if (j->count > 0 && j->cb) j->cb(j->cb_ctx, j->peers, j->count);
+    j->done = true;
 }
 
-int torrent_announce_cb(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
-                        const volatile bool *cancel, char *err, size_t errlen) {
+// Counts what the trackers deliver so the announce can stop waiting for the
+// stragglers once there is enough to work with.
+typedef struct {
+    torrent_peer_cb cb;
+    void *ctx;
+    volatile int total;
+} counting_ctx;
+
+static void counting_cb(void *c, const peer_addr *peers, int n) {
+    counting_ctx *w = c;
+    if (w->cb) w->cb(w->ctx, peers, n);
+    w->total += n;
+}
+
+// enough_peers > 0 turns on early stop: as soon as that many peers have been
+// delivered, or grace_ms has passed since the FIRST peer arrived, the trackers
+// still pending are cancelled instead of being waited out. A magnet needs only
+// a few peers to fetch its metadata; waiting for the slowest (dead) tracker
+// cost several seconds (UDP: 2 attempts x 2 s per step) for nothing.
+static int announce_impl(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
+                         const volatile bool *cancel, int enough_peers,
+                         int grace_ms, char *err, size_t errlen) {
     char hash_enc[61], peer_id_enc[61];
     uint8_t peer_id[20];
 
@@ -713,11 +921,15 @@ int torrent_announce_cb(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
     urlencode_bytes(t->info_hash, 20, hash_enc);
     urlencode_bytes(peer_id, 20, peer_id_enc);
 
-    // Announce to every tracker in PARALLEL, delivering peers via the callback
-    // the moment each tracker answers (so the fastest one unblocks downloading).
     ajob *jobs = calloc(t->tracker_count, sizeof(*jobs));
     if (!jobs) { set_err(err, errlen, "out of memory (announce)"); return -1; }
 
+    counting_ctx wrap = { cb, ctx, 0 };
+    volatile bool early_cancel = false;
+    bool early = enough_peers > 0;
+
+    // Announce to every tracker in PARALLEL, delivering peers via the callback
+    // the moment each tracker answers (so the fastest one unblocks downloading).
     for (int i = 0; i < t->tracker_count; i++) {
         ajob *j = &jobs[i];
         j->tracker = t->trackers[i];
@@ -726,15 +938,36 @@ int torrent_announce_cb(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
         memcpy(j->hash_enc, hash_enc, sizeof(hash_enc));
         memcpy(j->peer_id_enc, peer_id_enc, sizeof(peer_id_enc));
         j->left = t->total_len;
-        j->cb = cb;
-        j->cb_ctx = ctx;
-        j->cancel = cancel;
+        j->cb = early ? counting_cb : cb;
+        j->cb_ctx = early ? (void *)&wrap : ctx;
+        j->cancel = early ? &early_cancel : cancel;
 
         if (threadCreate(&j->thread, announce_thread, j, NULL, 0x8000, 0x2C, -2) == 0) {
             j->has_thread = true;
             threadStart(&j->thread);
         } else {
             announce_thread(j);  // fall back to inline if the thread won't start
+        }
+    }
+
+    if (early) {
+        u64 freq = armGetSystemTickFreq();
+        u64 first = 0;
+        for (;;) {
+            bool all_done = true;
+            for (int i = 0; i < t->tracker_count; i++)
+                if (jobs[i].has_thread && !jobs[i].done) { all_done = false; break; }
+            if (all_done) break;
+            if (cancel && *cancel) early_cancel = true;   // teardown still wins
+            int got = wrap.total;
+            u64 now = armGetSystemTick();
+            if (got >= enough_peers) early_cancel = true;
+            else if (got > 0) {
+                if (!first) first = now;
+                else if ((now - first) * 1000 / freq >= (u64)grace_ms)
+                    early_cancel = true;
+            }
+            svcSleepThread(25000000ULL);   // 25 ms
         }
     }
 
@@ -753,6 +986,11 @@ int torrent_announce_cb(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
     return answered;
 }
 
+int torrent_announce_cb(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
+                        const volatile bool *cancel, char *err, size_t errlen) {
+    return announce_impl(t, cb, ctx, cancel, 0, 0, err, errlen);
+}
+
 // Collector so the array-based torrent_announce reuses the callback machinery.
 typedef struct {
     peer_addr *peers;
@@ -766,6 +1004,17 @@ static void collect_cb(void *ctx, const peer_addr *peers, int n) {
     mutexLock(&c->lock);
     merge_peers(c->peers, &c->total, c->max, peers, n);
     mutexUnlock(&c->lock);
+}
+
+// Early-stop variant: returns once `enough` peers are in, or `grace_ms` after
+// the first one -- whichever comes first -- instead of waiting out every tracker.
+int torrent_announce_fast(const torrent_meta *t, peer_addr *peers, int max_peers,
+                          int enough, int grace_ms, char *err, size_t errlen) {
+    collector c = { peers, 0, max_peers };
+    mutexInit(&c.lock);
+    announce_impl(t, collect_cb, &c, NULL, enough, grace_ms, err, errlen);
+    if (c.total == 0) { set_err(err, errlen, "no peer from the trackers"); return -1; }
+    return c.total;
 }
 
 int torrent_announce(const torrent_meta *t, peer_addr *peers, int max_peers,

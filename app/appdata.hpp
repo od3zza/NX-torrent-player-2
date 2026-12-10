@@ -21,3 +21,16 @@
 // in the player. Kept so re-picking the same one costs nothing; they are a few
 // tens of KB each.
 #define APPDATA_SUBS     APPDATA_DIR "/subtitles"
+// Magnet metadata (the info dict BEP 9 pulls from peers), one <hash>.meta per
+// magnet, so reopening a magnet skips the tracker and metadata round-trips.
+// Pruned automatically past ~64 MB; "Clear metadata cache" in Options empties it.
+#define APPDATA_META     APPDATA_DIR "/meta"
+// What the player remembers about LOCAL playback (a .torrent or a magnet from
+// the Local tab; Stremio keeps its own position on the account): per torrent and
+// file, "<key>\t<file index>\t<position s>\t<duration s>", most recent first.
+// The first line of a torrent is also the file the picker offers first next time.
+#define APPDATA_RESUME   APPDATA_DIR "/resume.tsv"
+// A copy of the account's addon collection, written just before the addon
+// manager changes it (install/remove). Same format as Stremio's own export:
+// a JSON array of {manifest, transportUrl, flags}. The last change only.
+#define APPDATA_ADDONS_BACKUP APPDATA_DIR "/addons-backup.json"

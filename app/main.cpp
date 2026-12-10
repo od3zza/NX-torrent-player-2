@@ -142,6 +142,7 @@ void ensureAppDataDir()
     mkdir(APPDATA_TORRENTS, 0777); // where the user drops .torrent files
     mkdir(APPDATA_POSTERS, 0777);  // cached Stremio artwork
     mkdir(APPDATA_SUBS, 0777);     // subtitles pulled from Stremio addons
+    torrent_meta_cache_set_dir(APPDATA_META);  // also creates it; magnet metadata
 
     // Seed magnet.txt so the user has a file to edit from a PC (and knows the
     // format). Only when it does not exist yet -- never clobber their list.
@@ -681,16 +682,30 @@ void pickAndPlay(const std::string& source, const std::string& title,
             new PlayerActivity(source, {}, vids[0].name, vids[0].index));
         return;
     }
+    // The file played last goes on top, where the cursor starts: one A press to
+    // carry on with the episode you were watching.
+    std::vector<VideoFile> ordered = vids;
+    bool haveLast                  = false;
+    int last                       = localLastFile(source);
+    for (size_t k = 0; last >= 0 && k < ordered.size(); k++)
+        if (ordered[k].index == last)
+        {
+            std::rotate(ordered.begin(), ordered.begin() + k, ordered.begin() + k + 1);
+            haveLast = true;
+            break;
+        }
     std::vector<Row> rows;
-    for (const auto& v : vids)
+    for (size_t k = 0; k < ordered.size(); k++)
     {
         Row row;
-        row.label  = v.name;
-        row.detail = humanSize(v.length);
+        row.label  = ordered[k].name;
+        row.detail = (haveLast && k == 0 ? std::string(tr("Last played")) + "  \xC2\xB7  "
+                                          : std::string()) +
+                     humanSize(ordered[k].length);
         rows.push_back(row);
     }
     brls::Application::pushActivity(new ListActivity(
-        title, tr("Pick a file"), rows, [source, vids](int i) {
+        title, tr("Pick a file"), rows, [source, vids = ordered](int i) {
             brls::Logger::info("Playing {} file {} ({})", source, vids[i].index,
                                vids[i].name);
             brls::Application::pushActivity(

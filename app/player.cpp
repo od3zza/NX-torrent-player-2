@@ -32,6 +32,11 @@ extern "C" {
 #include "torrent.h"  // magnet metadata-fetch progress counters
 }
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+
 #include "i18n.hpp"
 
 // See setMagnetResolvedHook (player.hpp): fired with the played magnet and its
@@ -56,6 +61,61 @@ void* getProcAddress(void*, const char* name)
 // screen reaches 100% / hands over to the video). Bump this for smoother
 // playback on scarce swarms at the cost of a longer wait.
 constexpr double kBufferSecs = 15.0;
+
+// Adaptive start. Waiting for the full kBufferSecs is what made videos "take
+// forever" on high-bitrate sources: 15 s of a 20 Mbit/s file is ~37 MB, which
+// the console's wifi needs a long time to fetch. Playback may instead start as
+// soon as kStartMinSecs are buffered AND the cache is demonstrably filling
+// faster than it will be drained, i.e. the buffer keeps growing while playing.
+// A swarm that cannot keep up never reaches that rate and still waits for the
+// full kBufferSecs (or kStartMidSecs at a breakeven rate), as before.
+constexpr double kStartMinSecs  = 4.0;   // never start below this
+constexpr double kStartMidSecs  = 8.0;   // ...or below this unless rate >= kRateMid
+constexpr double kRateFast      = 1.6;   // buffered secs gained per real sec
+constexpr double kRateMid       = 1.1;
+constexpr double kRateWindowSec = 2.0;   // measure the rate over at least this
+
+// The three start thresholds for the "Start buffering" setting. "balanced" is
+// the defaults above; "fast" starts on less, "safe" waits for more. The upper
+// value must stay well under the demuxer's cache-secs (see the mpv options).
+struct StartTarget
+{
+    double minSecs, midSecs, fullSecs;
+};
+
+static StartTarget startTarget()
+{
+    const std::string& m = config::get().startBuffer;
+    if (m == "fast") return { 3.0, 6.0, 10.0 };
+    if (m == "safe") return { 8.0, 12.0, 25.0 };
+    return { kStartMinSecs, kStartMidSecs, kBufferSecs };
+}
+
+// Next-episode pre-fetch: starts in the last kPrewarmSecs of an episode, and only
+// once the demuxer holds kPrewarmMinBufferSecs -- the network is for the video
+// first. Looks at the first kPrewarmMaxStreams sources of the next episode.
+constexpr double kPrewarmSecs          = 420.0;
+constexpr double kPrewarmMinBufferSecs = 20.0;
+constexpr int kPrewarmMaxStreams       = 3;
+// Same list the source picker appends to a bare info hash.
+constexpr const char* kPrewarmTrackers =
+    "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.demonii.com%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A6969%2Fannounce"
+    "&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.moeking.me%3A6969%2Fannounce"
+    "&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce";
+
+static bool looksLike4k(const stremio::Stream& s)
+{
+    std::string hay = s.name + " " + s.title;
+    for (auto& c : hay) c = (char)std::tolower((unsigned char)c);
+    return hay.find("2160") != std::string::npos ||
+           hay.find("4k") != std::string::npos ||
+           hay.find("uhd") != std::string::npos;
+}
 
 // The loudness boost (Options -> Boost quiet audio). Realtime normalisation to
 // a consistent target: quiet 5.1 dialogue comes up without clipping the loud
@@ -200,6 +260,123 @@ void popActivitiesThen(int n, std::function<void()> then)
 
 } // namespace
 
+//-----------------------------------------------------------------------------
+// Local playback memory (resume.tsv)
+//-----------------------------------------------------------------------------
+
+namespace
+{
+struct ResumeRec
+{
+    std::string key;
+    int file   = -1;
+    double pos = 0.0, dur = 0.0;
+};
+
+constexpr size_t kResumeMax = 300;  // records kept, most recent first
+
+// A magnet is known by its info hash whatever trackers/name it carries; a
+// .torrent by its path.
+std::string resumeKey(const std::string& source)
+{
+    if (source.rfind("magnet:", 0) == 0)
+    {
+        size_t p = source.find("btih:");
+        if (p != std::string::npos)
+        {
+            p += 5;
+            size_t e      = source.find('&', p);
+            std::string h = source.substr(p, e == std::string::npos ? e : e - p);
+            for (auto& c : h) c = (char)std::tolower((unsigned char)c);
+            return "m:" + h;
+        }
+    }
+    std::string k = "f:" + source;
+    for (auto& c : k)
+        if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+    return k;
+}
+
+std::vector<ResumeRec> readResume()
+{
+    std::vector<ResumeRec> out;
+    FILE* f = std::fopen(APPDATA_RESUME, "rb");
+    if (!f) return out;
+    std::string body;
+    char buf[1024];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
+    std::fclose(f);
+
+    size_t i = 0;
+    while (i < body.size() && out.size() < kResumeMax)
+    {
+        size_t e = body.find('\n', i);
+        if (e == std::string::npos) e = body.size();
+        std::string line = body.substr(i, e - i);
+        i                = e + 1;
+        size_t a = line.find('\t');
+        size_t b = a == std::string::npos ? a : line.find('\t', a + 1);
+        size_t c = b == std::string::npos ? b : line.find('\t', b + 1);
+        if (c == std::string::npos) continue;
+        ResumeRec r;
+        r.key  = line.substr(0, a);
+        r.file = std::atoi(line.substr(a + 1, b - a - 1).c_str());
+        r.pos  = std::atof(line.substr(b + 1, c - b - 1).c_str());
+        r.dur  = std::atof(line.substr(c + 1).c_str());
+        out.push_back(r);
+    }
+    return out;
+}
+}  // namespace
+
+bool localResumeFor(const std::string& source, int fileIndex, LocalResume& out)
+{
+    std::string key = resumeKey(source);
+    for (const auto& r : readResume())
+        if (r.key == key && r.file == fileIndex)
+        {
+            out.posSec = r.pos;
+            out.durSec = r.dur;
+            return true;
+        }
+    return false;
+}
+
+int localLastFile(const std::string& source)
+{
+    std::string key = resumeKey(source);
+    for (const auto& r : readResume())  // most recent first
+        if (r.key == key) return r.file;
+    return -1;
+}
+
+void localResumeSave(const std::string& source, int fileIndex, double posSec,
+                     double durSec)
+{
+    std::string key = resumeKey(source);
+    std::vector<ResumeRec> all = readResume();
+    all.erase(std::remove_if(all.begin(), all.end(),
+                             [&](const ResumeRec& r) {
+                                 return r.key == key && r.file == fileIndex;
+                             }),
+              all.end());
+    ResumeRec cur;
+    cur.key  = key;
+    cur.file = fileIndex;
+    cur.pos  = posSec;
+    cur.dur  = durSec;
+    all.insert(all.begin(), cur);
+    if (all.size() > kResumeMax) all.resize(kResumeMax);
+
+    FILE* f = std::fopen(APPDATA_RESUME, "wb");
+    if (!f) return;
+    for (const auto& r : all)
+        std::fprintf(f, "%s\t%d\t%.1f\t%.1f\n", r.key.c_str(), r.file, r.pos,
+                     r.dur);
+    std::fclose(f);
+}
+
 MpvView::MpvView(const std::string& source, const PlayerArt& art,
                  const std::string& titleOverride, int fileIndex,
                  WatchInfo watchInfo)
@@ -250,6 +427,22 @@ MpvView::MpvView(const std::string& source, const PlayerArt& art,
         buildLoadingOverlay(title);
     }
     registerPlayerActions();
+
+    loadStart = std::chrono::steady_clock::now();
+
+    // Local playback (no Stremio account involved): remember what is playing so
+    // the position can be saved, and pick up where it was left. An explicit
+    // resume point from the caller wins.
+    if (watch.authKey.empty() && fileIndex >= 0)
+    {
+        localSource    = source;
+        localFileIndex = fileIndex;
+        LocalResume lr;
+        if (config::get().resumeLocal && watch.resumeSec <= 1.0 &&
+            localResumeFor(source, fileIndex, lr) && lr.posSec > 60.0 &&
+            (lr.durSec <= 0.0 || lr.posSec < lr.durSec * 0.95))
+            watch.resumeSec = lr.posSec;
+    }
 
     startEngine(source, fileIndex);
 }
@@ -686,6 +879,8 @@ void MpvView::onPlayPause()
     }
 
     userPaused = !userPaused;
+    // Pausing while the buffer is empty means "let it fill": it resumes by itself.
+    refillPause = userPaused && buffering;
     mpv_set_property_string(mpv, "pause", userPaused ? "yes" : "no");
     setControlsVisible(userPaused);
 }
@@ -963,6 +1158,8 @@ void MpvView::updateNextCard()
 {
     if (!nextCard) return;
 
+    maybePrewarmNext();
+
     double left = obsDur - obsPos;
     bool want   = ready && !ended && !settingsOpen && !watch.nextVideoId.empty()
                 && obsDur > 0.0 && left > 0.0 && left <= kNextCardSecs;
@@ -976,6 +1173,67 @@ void MpvView::updateNextCard()
     }
     nextCard->setVisibility(want ? brls::Visibility::VISIBLE
                                  : brls::Visibility::GONE);
+}
+
+// Warms the metadata cache for the next episode: asks the first source addon for
+// its streams and fetches the metadata of the first few torrents, one at a time,
+// so the one that gets picked opens without the tracker + metadata wait. Needs a
+// comfortable buffer first, runs once, and captures nothing of this view: it
+// must finish even after the episode ends -- that is exactly when it pays off.
+void MpvView::maybePrewarmNext()
+{
+    if (prewarmStarted || !config::get().prewarmNext) return;
+    if (watch.authKey.empty() || watch.type.empty() || watch.nextVideoId.empty())
+        return;
+    if (!ready || ended || obsDur <= 0.0) return;
+    double left = obsDur - obsPos;
+    if (left <= 0.0 || left > kPrewarmSecs) return;
+    if (obsCacheSecs < kPrewarmMinBufferSecs) return;  // video first
+
+    prewarmStarted   = true;
+    std::string type = watch.type;
+    std::string vid  = watch.nextVideoId;
+    brls::Logger::info("[prewarm] next episode {}", vid);
+
+    stremio::fetchAddonsAsync(watch.authKey, [type, vid](stremio::AddonsResult ar) {
+        if (!ar.ok) return;
+        std::string base;
+        for (const auto& a : ar.addons)
+            if (a.hasStream && a.supportsType(type))
+            {
+                base = a.base;
+                break;
+            }
+        if (base.empty()) return;
+
+        stremio::fetchStreamsAsync(base, type, vid, [](stremio::StreamsResult sr) {
+            if (!sr.ok) return;
+            auto magnets    = std::make_shared<std::vector<std::string>>();
+            bool skip4k     = config::get().hide4k;
+            for (const auto& s : sr.streams)
+            {
+                if (s.infoHash.empty()) continue;
+                if (skip4k && looksLike4k(s)) continue;
+                magnets->push_back("magnet:?xt=urn:btih:" + s.infoHash +
+                                   kPrewarmTrackers);
+                if ((int)magnets->size() >= kPrewarmMaxStreams) break;
+            }
+            if (magnets->empty()) return;
+
+            brls::async([magnets]() {
+                for (const auto& m : *magnets)
+                {
+                    torrent_meta* t =
+                        (torrent_meta*)std::calloc(1, sizeof(torrent_meta));
+                    if (!t) break;
+                    char err[128] = { 0 };
+                    if (torrent_load_magnet(t, m.c_str(), err, sizeof(err)) == 0)
+                        torrent_unload(t);  // the fetch itself filled the cache
+                    std::free(t);
+                }
+            });
+        });
+    });
 }
 
 // Leaves the player and opens the next episode's sources. Everything it needs
@@ -1693,12 +1951,13 @@ void MpvView::buildLoadingOverlay(const std::string& title)
     bufSpinner->animate(true);
     bufferOverlay->addView(bufSpinner);
 
-    auto* bufLabel = new brls::Label();
-    bufLabel->setText(tr("Buffering..."));
-    bufLabel->setFontSize(18);
-    bufLabel->setTextColor(nvgRGB(255, 255, 255));
-    bufLabel->setMargins(0, 0, 0, 12);
-    bufferOverlay->addView(bufLabel);
+    bufferLabel = new brls::Label();
+    bufferLabel->setText(tr("Buffering..."));
+    bufferText = "Buffering...";
+    bufferLabel->setFontSize(18);
+    bufferLabel->setTextColor(nvgRGB(255, 255, 255));
+    bufferLabel->setMargins(0, 0, 0, 12);
+    bufferOverlay->addView(bufferLabel);
 
     this->addView(bufferOverlay);
 
@@ -2115,6 +2374,10 @@ void MpvView::updateLoadingOverlay()
                           total);
             statusLabel->setText(b);
         }
+        else if (statusLabel &&
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                               loadStart).count() >= 8.0)
+            statusLabel->setText(tr("Still looking for peers..."));
         return;
     }
 
@@ -2128,8 +2391,41 @@ void MpvView::updateLoadingOverlay()
         double secs = obsCacheSecs;
         if (secs >= 0.0)
         {
-            pct = (int)(secs / kBufferSecs * 100.0);
-            if (secs >= kBufferSecs)
+            auto tnow = std::chrono::steady_clock::now();
+
+            // Fill rate over a sliding window of >= kRateWindowSec: the window
+            // start is re-anchored every time it grows past 2x that, so the
+            // figure follows the current download speed, not the whole load.
+            if (startWindowSecs < 0.0 || secs < startWindowSecs)
+            {
+                startWindowAt   = tnow;   // first sample, or the cache shrank
+                startWindowSecs = secs;
+            }
+            double wdt =
+                std::chrono::duration<double>(tnow - startWindowAt).count();
+            double rate = 0.0;
+            if (wdt >= kRateWindowSec)
+            {
+                rate = (secs - startWindowSecs) / wdt;
+                if (wdt >= 2.0 * kRateWindowSec)
+                {
+                    startWindowAt   = tnow;
+                    startWindowSecs = secs;
+                }
+            }
+
+            // The bar fills toward whichever start condition is nearest.
+            StartTarget st = startTarget();
+            double target  = st.fullSecs;
+            if (rate >= kRateFast)
+                target = st.minSecs;
+            else if (rate >= kRateMid)
+                target = st.midSecs;
+            pct = (int)(secs / target * 100.0);
+            etaSecs = (rate >= 0.05 && secs < target) ? (target - secs) / rate
+                                                      : -1.0;
+
+            if (secs >= target)
                 ready = true;  // buffered enough -> unpause and show video
         }
 
@@ -2169,12 +2465,23 @@ void MpvView::updateLoadingOverlay()
         if (tfs)
             torrentfs_stats(tfs, &piecesDone, &piecesTotal, &playhead);
 
-        const char* status;
+        double loadingFor =
+            std::chrono::duration<double>(now - loadStart).count();
+        std::string status;
         if (!fileLoaded)
-            status = (peers > 0) ? tr("Downloading header...")
-                                 : tr("Connecting to peers...");
+            status = (peers > 0)           ? tr("Downloading header...")
+                     : (loadingFor >= 8.0) ? tr("Still looking for peers...")
+                                           : tr("Connecting to peers...");
         else
+        {
             status = tr("Buffering...");
+            if (etaSecs > 0.0 && etaSecs < 900.0)
+            {
+                char eb[32];
+                std::snprintf(eb, sizeof(eb), " ~%d s", (int)(etaSecs + 0.5));
+                status += eb;
+            }
+        }
         statusLabel->setText(status);
 
         char sbuf[192];
@@ -2196,12 +2503,54 @@ void MpvView::updateBufferIndicator()
     // stream is struggling); hide it once it recovers. Small hysteresis so it
     // doesn't flicker.
     double secs = obsCacheSecs;  // async-observed; no sync mpv call per frame
+    auto now    = std::chrono::steady_clock::now();
     bool stalling = buffering ? (secs < 1.0) : (secs < 0.25);
     if (stalling != buffering)
     {
-        buffering = stalling;
-        bufferOverlay->setVisibility(stalling ? brls::Visibility::VISIBLE
-                                              : brls::Visibility::GONE);
+        buffering  = stalling;
+        stallSince = now;
+    }
+
+    // Paused to let the buffer refill (A during a stall): take over again by
+    // ourselves once there is a cushion, unless the user did something else.
+    double goal = startTarget().midSecs;
+    if (refillPause)
+    {
+        if (!userPaused || seeking)
+            refillPause = false;
+        else if (secs >= goal)
+        {
+            refillPause = false;
+            userPaused  = false;
+            mpv_set_property_string(mpv, "pause", "no");
+            setControlsVisible(false);
+        }
+    }
+
+    bool show = buffering || refillPause;
+    std::string text;
+    if (refillPause)
+    {
+        int pct = secs <= 0.0 ? 0 : (int)(secs / goal * 100.0);
+        if (pct > 99) pct = 99;
+        text = std::string(tr("Refilling... ")) + std::to_string(pct) + "%";
+    }
+    else if (buffering && !userPaused &&
+             std::chrono::duration<double>(now - stallSince).count() >= 2.5)
+        text = tr("Low buffer - press A to pause and refill");
+    else
+        text = tr("Buffering...");
+
+    if (bufferLabel && text != bufferText)
+    {
+        bufferText = text;
+        bufferLabel->setText(text);
+    }
+    if (show != bufferShown)
+    {
+        bufferShown = show;
+        bufferOverlay->setVisibility(show ? brls::Visibility::VISIBLE
+                                          : brls::Visibility::GONE);
     }
 }
 
@@ -2652,7 +3001,10 @@ void MpvView::logStats()
 void MpvView::maybePushWatchState(bool force)
 {
     if (watch.authKey.empty() || watch.itemId.empty())
+    {
+        saveLocalProgress(force);  // not a Stremio playback: keep it on the SD
         return;
+    }
 
     // Finished an episode that has a next one -- reached EOF, or stopped within
     // the last 5% (people press B over the credits instead of waiting for EOF,
@@ -2683,6 +3035,25 @@ void MpvView::maybePushWatchState(bool force)
     watchPushValid = true;
     stremio::pushWatchStateAsync(watch.authKey, watch.itemId, watch.videoId,
                                  lastPosSec, lastDurSec);
+}
+
+// Local playback: writes the position to resume.tsv -- every minute while
+// watching, and once more on teardown. Finished (or barely started) is stored as
+// position 0, which keeps "last played file" without resuming a credits roll.
+void MpvView::saveLocalProgress(bool force)
+{
+    if (!watch.authKey.empty() || localSource.empty() || localFileIndex < 0 ||
+        !ready)
+        return;
+    auto now = std::chrono::steady_clock::now();
+    if (!force && localSaveValid &&
+        std::chrono::duration<double>(now - localSaveLast).count() < 60.0)
+        return;
+    localSaveLast  = now;
+    localSaveValid = true;
+    bool finished  = ended || (lastDurSec > 0.0 && lastPosSec >= lastDurSec * 0.95);
+    double pos     = (finished || lastPosSec < 30.0) ? 0.0 : lastPosSec;
+    localResumeSave(localSource, localFileIndex, pos, lastDurSec);
 }
 
 // Enter scrub mode: pause and pin the cursor to where playback currently is.
